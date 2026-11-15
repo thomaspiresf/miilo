@@ -205,6 +205,17 @@ export function InvoiceImportDialog({
 
   const patch = (key: string, p: Partial<Row>) => setRows((cur) => cur.map((r) => (r.key === key ? { ...r, ...p } : r)));
 
+  /** Item em branco no fim da lista; rola até ele e foca o nome. */
+  function addManualRow() {
+    const row = blankRow();
+    setRows((cur) => [...cur, row]);
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`inv-row-${row.key}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      el?.querySelector<HTMLInputElement>("input[type=text], input:not([type])")?.focus();
+    });
+  }
+
   function removeRow(key: string) {
     setRows((cur) => {
       const gone = cur.find((x) => x.key === key);
@@ -417,13 +428,14 @@ export function InvoiceImportDialog({
               {error && <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>}
               <button
                 type="button"
+                disabled={step === "scanning"}
                 onClick={() => {
                   setRows([blankRow()]);
                   setStep("review");
                 }}
-                className="text-xs font-medium text-muted underline-offset-2 hover:text-foreground hover:underline"
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-border px-4 py-3 text-sm font-semibold transition hover:bg-black/5 disabled:opacity-60"
               >
-                Prefiro adicionar os itens na mão
+                <Plus className="h-4 w-4" /> Adicionar produto manualmente
               </button>
             </div>
           )}
@@ -445,6 +457,7 @@ export function InvoiceImportDialog({
                   return (
                     <div
                       key={r.key}
+                      id={`inv-row-${r.key}`}
                       className={cn("space-y-3 rounded-2xl border border-border p-3.5", !r.include && "opacity-50")}
                     >
                       <div className="flex items-center gap-2.5">
@@ -654,10 +667,11 @@ export function InvoiceImportDialog({
 
               <button
                 type="button"
-                onClick={() => setRows((cur) => [...cur, blankRow()])}
-                className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+                onClick={addManualRow}
+                disabled={step === "saving"}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-border px-4 py-3 text-sm font-semibold text-primary transition hover:border-primary/50 hover:bg-primary/5 disabled:opacity-60"
               >
-                <Plus className="h-4 w-4" /> Adicionar item
+                <Plus className="h-4 w-4" /> Adicionar produto manualmente
               </button>
 
               {error && <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>}
