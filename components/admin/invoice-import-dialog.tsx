@@ -3,19 +3,27 @@
 import { useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertCircle, CheckCircle2, FileText, Plus, ScanLine, Trash2 } from "lucide-react";
+import { AlertCircle, CheckCircle2, FileText, ImagePlus, Plus, ScanLine, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Modal, ModalContent } from "@/components/ui/modal";
 import { Spinner } from "@/components/ui/misc";
 import { importInvoiceItemsAction, type ImportItem, type ImportResult } from "@/app/admin/produtos/import-actions";
+import { addImageUrlAction } from "@/app/admin/actions";
+import { uploadToStorage } from "@/lib/admin-upload";
+import { computeMargins } from "@/lib/pricing-math";
 import { resizeImageForUpload } from "@/lib/image-resize";
 import { formatBRL, parseMoney } from "@/lib/format";
 import type { ExistingProduct, ScanItemResult, ScanResponse } from "@/lib/invoice-types";
-import type { CategoryKind } from "@/lib/types";
+import type { CategoryKind, PricingSettings } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type CategoryOption = { id: string; name: string; kind: CategoryKind };
+
+const MAX_IMAGE_MB = 10;
+const MAX_IMAGES_PER_ROW = 8;
+
+type RowImage = { id: string; file: File; url: string };
 
 type Row = {
   key: string;
@@ -31,6 +39,9 @@ type Row = {
   productId: string;
   variantId: string;
   suggestedPrice: number | null;
+  /** fotos escolhidas (já redimensionadas) — sobem depois que o produto é criado */
+  images: RowImage[];
+  imgBusy: boolean;
 };
 
 const SELECT =
@@ -56,6 +67,8 @@ function rowFromScan(it: ScanItemResult, categories: CategoryOption[]): Row {
     productId: it.match?.productId ?? "",
     variantId: it.match?.variantId ?? "",
     suggestedPrice: it.suggestedPrice,
+    images: [],
+    imgBusy: false,
   };
 }
 
@@ -73,7 +86,46 @@ const blankRow = (): Row => ({
   productId: "",
   variantId: "",
   suggestedPrice: null,
+  images: [],
+  imgBusy: false,
 });
+
+const fmtPct = (n: number) => `${n.toFixed(1).replace(".", ",")}%`;
+
+/** Custo, preço e quantidade que a linha vai efetivamente usar (null se faltar algo pra calcular margem). */
+function rowEconomics(r: Row, existing: ExistingProduct[]): { cost: number; price: number; qty: number } | null {
+  const cost = parseMoney(r.cost);
+  const qty = Math.round(parseMoney(r.quantity) ?? 0);
+  if (cost == null || cost <= 0) return null;
+  if (r.mode === "new") {
+    const price = parseMoney(r.price);
+    return price != null && price > 0 ? { cost, price, qty } : null;
+  }
+  const price = existing.find((p) => p.id === r.productId)?.variants.find((v) => v.id === r.variantId)?.price;
+  return price != null && price > 0 ? { cost, price, qty } : null;
+}
+
+/** Margem que está sendo trabalhada naquele item, com as mesmas contas da página de Precificação. */
+function MarginInfo({ cost, price, pricing, prefix }: { cost: number; price: number; pricing: PricingSettings; prefix?: string }) {
+  const m = computeMargins(cost, price, pricing);
+  if (m.contribPct == null || m.contribValue == null || m.grossPct == null) return null;
+  const target = pricing.targetMarginPercent;
+  const tone = m.contribPct < 0 ? "text-danger" : m.contribPct < target ? "text-warning" : "text-success";
+  return (
+    <p className="col-span-full text-[11px] text-muted">
+      {prefix}
+      <span title="Contribuição = o que sobra do preço depois do custo, embalagem, taxa do Mercado Pago e imposto">
+        Margem de contribuição{" "}
+        <span className={cn("font-semibold", tone)}>
+          {fmtPct(m.contribPct)} ({formatBRL(m.contribValue)}/un)
+        </span>
+      </span>{" "}
+      · meta {fmtPct(target)} · bruta {fmtPct(m.grossPct)}
+      {m.markup != null && <> · preço = {m.markup.toFixed(1).replace(".", ",")}x o custo</>}
+      {m.contribPct < 0 && <span className="font-semibold text-danger"> — venderia no prejuízo</span>}
+    </p>
+  );
+}
 
 /**
  * Cadastro de produtos por nota: lê a foto/PDF da nota com IA, mostra os itens (nome, quantidade,
@@ -83,14 +135,18 @@ const blankRow = (): Row => ({
 export function InvoiceImportDialog({
   categories,
   existing,
+  pricing,
   variant = "outline",
 }: {
   categories: CategoryOption[];
   existing: ExistingProduct[];
+  pricing: PricingSettings;
   variant?: "outline" | "primary";
 }) {
   const router = useRouter();
   const fileRef = useRef<HTMLInputElement>(null);
+  const imgInputRef = useRef<HTMLInputElement>(null);
+  const imgTargetRef = useRef<string>("");
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState<"pick" | "scanning" | "review" | "saving" | "done">("pick");
   const [rows, setRows] = useState<Row[]>([]);
@@ -101,8 +157,15 @@ export function InvoiceImportDialog({
   });
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<ImportResult[]>([]);
+  const [progress, setProgress] = useState<string | null>(null);
+  const [imageNotes, setImageNotes] = useState<Record<number, { text: string; ok: boolean }>>({});
+
+  const revokeRows = (list: Row[]) => list.forEach((r) => r.images.forEach((im) => URL.revokeObjectURL(im.url)));
 
   function reset() {
+    revokeRows(rows);
+    setProgress(null);
+    setImageNotes({});
     setStep("pick");
     setRows([]);
     setInfo({ supplier: null, date: null, message: null });
@@ -142,18 +205,75 @@ export function InvoiceImportDialog({
 
   const patch = (key: string, p: Partial<Row>) => setRows((cur) => cur.map((r) => (r.key === key ? { ...r, ...p } : r)));
 
-  function buildPayload(): { items: ImportItem[]; problem: string | null } {
+  function removeRow(key: string) {
+    setRows((cur) => {
+      const gone = cur.find((x) => x.key === key);
+      if (gone) revokeRows([gone]);
+      return cur.filter((x) => x.key !== key);
+    });
+  }
+
+  function pickImages(key: string) {
+    imgTargetRef.current = key;
+    imgInputRef.current?.click();
+  }
+
+  /** Redimensiona já na escolha (HEIC do iPhone vira JPEG) — assim a miniatura abre em qualquer navegador. */
+  async function addImages(files: FileList | null) {
+    const key = imgTargetRef.current;
+    if (imgInputRef.current) imgInputRef.current.value = "";
+    if (!files?.length || !key) return;
+    setError(null);
+    patch(key, { imgBusy: true });
+    const added: RowImage[] = [];
+    let problem: string | null = null;
+    for (const file of Array.from(files)) {
+      if (file.size > MAX_IMAGE_MB * 1024 * 1024) {
+        problem = `"${file.name}" passa de ${MAX_IMAGE_MB} MB. Reduza a imagem.`;
+        continue;
+      }
+      try {
+        const prepared = await resizeImageForUpload(file);
+        added.push({ id: newKey(), file: prepared, url: URL.createObjectURL(prepared) });
+      } catch {
+        problem = `Não consegui abrir "${file.name}".`;
+      }
+    }
+    setRows((cur) =>
+      cur.map((r) => {
+        if (r.key !== key) return r;
+        const room = Math.max(0, MAX_IMAGES_PER_ROW - r.images.length);
+        added.slice(room).forEach((im) => URL.revokeObjectURL(im.url));
+        return { ...r, images: [...r.images, ...added.slice(0, room)], imgBusy: false };
+      }),
+    );
+    if (problem) setError(problem);
+  }
+
+  function removeImage(key: string, id: string) {
+    setRows((cur) =>
+      cur.map((r) => {
+        if (r.key !== key) return r;
+        const gone = r.images.find((im) => im.id === id);
+        if (gone) URL.revokeObjectURL(gone.url);
+        return { ...r, images: r.images.filter((im) => im.id !== id) };
+      }),
+    );
+  }
+
+  function buildPayload(): { items: ImportItem[]; sources: Row[]; problem: string | null } {
     const items: ImportItem[] = [];
+    const sources: Row[] = [];
     for (const r of rows.filter((x) => x.include)) {
       const qty = Math.round(parseMoney(r.quantity) ?? NaN);
       const cost = r.cost.trim() === "" ? 0 : (parseMoney(r.cost) ?? NaN);
-      if (!Number.isFinite(qty) || qty < 0) return { items, problem: `Quantidade inválida em “${r.name || "item"}”.` };
-      if (!Number.isFinite(cost) || cost < 0) return { items, problem: `Custo inválido em “${r.name || "item"}”.` };
+      if (!Number.isFinite(qty) || qty < 0) return { items, sources, problem: `Quantidade inválida em “${r.name || "item"}”.` };
+      if (!Number.isFinite(cost) || cost < 0) return { items, sources, problem: `Custo inválido em “${r.name || "item"}”.` };
       if (r.mode === "new") {
         const price = parseMoney(r.price);
-        if (r.name.trim().length < 2) return { items, problem: "Dê um nome a todos os produtos novos." };
-        if (!r.categoryId) return { items, problem: `Escolha a categoria de “${r.name}”.` };
-        if (price == null || price <= 0) return { items, problem: `Informe o preço de venda de “${r.name}”.` };
+        if (r.name.trim().length < 2) return { items, sources, problem: "Dê um nome a todos os produtos novos." };
+        if (!r.categoryId) return { items, sources, problem: `Escolha a categoria de “${r.name}”.` };
+        if (price == null || price <= 0) return { items, sources, problem: `Informe o preço de venda de “${r.name}”.` };
         items.push({
           mode: "new",
           name: r.name.trim(),
@@ -164,29 +284,69 @@ export function InvoiceImportDialog({
           cost,
           price,
         });
+        sources.push(r);
       } else {
-        if (!r.productId || !r.variantId) return { items, problem: `Escolha o produto e a variação de “${r.name || "item"}”.` };
-        if (qty < 1) return { items, problem: `Quantidade da reposição de “${r.name || "item"}” deve ser ao menos 1.` };
+        if (!r.productId || !r.variantId) return { items, sources, problem: `Escolha o produto e a variação de “${r.name || "item"}”.` };
+        if (qty < 1) return { items, sources, problem: `Quantidade da reposição de “${r.name || "item"}” deve ser ao menos 1.` };
         items.push({ mode: "restock", productId: r.productId, variantId: r.variantId, quantity: qty, cost: cost > 0 ? cost : null });
+        sources.push(r);
       }
     }
-    return { items, problem: items.length === 0 ? "Marque ao menos um item." : null };
+    return { items, sources, problem: items.length === 0 ? "Marque ao menos um item." : null };
   }
 
   async function submit() {
-    const { items, problem } = buildPayload();
+    const { items, sources, problem } = buildPayload();
     if (problem) {
       setError(problem);
       return;
     }
+    if (rows.some((r) => r.imgBusy)) {
+      setError("Espera as fotos terminarem de carregar.");
+      return;
+    }
     setError(null);
     setStep("saving");
+    setProgress("Cadastrando os produtos…");
     const res = await importInvoiceItemsAction(items);
     if (!res.ok) {
       setError(res.error);
+      setProgress(null);
       setStep("review");
       return;
     }
+
+    // Foto só sobe depois que o produto existe (o arquivo vai numa pasta com o id dele).
+    const notes: Record<number, { text: string; ok: boolean }> = {};
+    const withPhotos = res.results.filter((r) => r.ok && r.productId && (sources[r.index]?.images.length ?? 0) > 0);
+    const totalPhotos = withPhotos.reduce((n, r) => n + sources[r.index].images.length, 0);
+    let sent = 0;
+    for (const r of withPhotos) {
+      const imgs = sources[r.index].images;
+      let ok = 0;
+      let lastError = "";
+      for (const im of imgs) {
+        setProgress(`Enviando fotos… ${sent + 1} de ${totalPhotos}`);
+        try {
+          const path = await uploadToStorage(im.file, { productId: r.productId!, kind: "image" });
+          const fd = new FormData();
+          fd.append("productId", r.productId!);
+          fd.append("url", path);
+          await addImageUrlAction(fd);
+          ok++;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : "falha no envio";
+        }
+        sent++;
+      }
+      notes[r.index] =
+        ok === imgs.length
+          ? { text: `${ok} foto${ok === 1 ? "" : "s"} enviada${ok === 1 ? "" : "s"}`, ok: true }
+          : { text: `${ok} de ${imgs.length} fotos enviadas (${lastError}) — adicione o resto abrindo o produto`, ok: false };
+    }
+
+    setImageNotes(notes);
+    setProgress(null);
     setResults(res.results);
     setStep("done");
   }
@@ -195,6 +355,21 @@ export function InvoiceImportDialog({
   const totalCost = rows
     .filter((r) => r.include)
     .reduce((s, r) => s + (parseMoney(r.cost) ?? 0) * (parseMoney(r.quantity) ?? 0), 0);
+
+  // margem do lote inteiro (só itens com custo, preço e quantidade válidos)
+  const batch = (() => {
+    let revenue = 0;
+    let contrib = 0;
+    for (const r of rows.filter((x) => x.include)) {
+      const eco = rowEconomics(r, existing);
+      if (!eco || eco.qty < 1) continue;
+      const m = computeMargins(eco.cost, eco.price, pricing);
+      if (m.contribValue == null) continue;
+      revenue += eco.price * eco.qty;
+      contrib += m.contribValue * eco.qty;
+    }
+    return revenue > 0 ? { revenue, contrib, pct: (contrib / revenue) * 100 } : null;
+  })();
 
   return (
     <>
@@ -215,6 +390,14 @@ export function InvoiceImportDialog({
             accept="image/*,.heic,.heif,application/pdf"
             className="hidden"
             onChange={(e) => onFile(e.target.files?.[0])}
+          />
+          <input
+            ref={imgInputRef}
+            type="file"
+            accept="image/*,.heic,.heif"
+            multiple
+            className="hidden"
+            onChange={(e) => addImages(e.target.files)}
           />
 
           {(step === "pick" || step === "scanning") && (
@@ -258,6 +441,7 @@ export function InvoiceImportDialog({
               <div className="space-y-3">
                 {rows.map((r) => {
                   const product = existing.find((p) => p.id === r.productId);
+                  const eco = rowEconomics(r, existing);
                   return (
                     <div
                       key={r.key}
@@ -279,7 +463,7 @@ export function InvoiceImportDialog({
                         />
                         <button
                           type="button"
-                          onClick={() => setRows((cur) => cur.filter((x) => x.key !== r.key))}
+                          onClick={() => removeRow(r.key)}
                           aria-label="Remover item"
                           className="shrink-0 rounded-lg p-2 text-muted hover:bg-danger/10 hover:text-danger"
                         >
@@ -369,6 +553,40 @@ export function InvoiceImportDialog({
                               )}
                             </p>
                           )}
+                          {eco && <MarginInfo cost={eco.cost} price={eco.price} pricing={pricing} />}
+
+                          <div className="col-span-full">
+                            <p className="mb-1.5 text-[11px] font-medium text-muted">
+                              Fotos <span className="font-normal">(opcional — dá pra adicionar depois no produto)</span>
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {r.images.map((im) => (
+                                <div key={im.id} className="relative h-16 w-16 overflow-hidden rounded-lg border border-border bg-black/5">
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img src={im.url} alt="" className="h-full w-full object-cover" />
+                                  <button
+                                    type="button"
+                                    onClick={() => removeImage(r.key, im.id)}
+                                    aria-label="Remover foto"
+                                    className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white hover:bg-black/80"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ))}
+                              {r.images.length < MAX_IMAGES_PER_ROW && (
+                                <button
+                                  type="button"
+                                  onClick={() => pickImages(r.key)}
+                                  disabled={r.imgBusy || step === "saving"}
+                                  className="flex h-16 w-16 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-border text-[10px] text-muted transition hover:border-foreground/40 hover:text-foreground disabled:opacity-60"
+                                >
+                                  {r.imgBusy ? <Spinner className="h-4 w-4" /> : <ImagePlus className="h-4 w-4" />}
+                                  {r.imgBusy ? "lendo…" : "Adicionar"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       ) : (
                         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-6">
@@ -424,6 +642,9 @@ export function InvoiceImportDialog({
                               className="mt-1 h-10"
                             />
                           </label>
+                          {eco && (
+                            <MarginInfo cost={eco.cost} price={eco.price} pricing={pricing} prefix={`No preço atual (${formatBRL(eco.price)}): `} />
+                          )}
                         </div>
                       )}
                     </div>
@@ -444,7 +665,17 @@ export function InvoiceImportDialog({
               <div className="sticky bottom-0 -mx-1 flex flex-wrap items-center justify-between gap-3 border-t border-border bg-background px-1 pt-3">
                 <p className="text-xs text-muted">
                   {selected} item{selected === 1 ? "" : "ns"} · custo total {formatBRL(totalCost)}
-                  <span className="block">Produtos novos entram como rascunho (sem aparecer na loja) até você colocar a foto.</span>
+                  {batch && (
+                    <span className="block">
+                      Venda estimada {formatBRL(batch.revenue)} · contribuição{" "}
+                      <span className={cn("font-semibold", batch.pct < 0 ? "text-danger" : batch.pct < pricing.targetMarginPercent ? "text-warning" : "text-success")}>
+                        {formatBRL(batch.contrib)} ({fmtPct(batch.pct)})
+                      </span>{" "}
+                      · meta {fmtPct(pricing.targetMarginPercent)}
+                    </span>
+                  )}
+                  <span className="block">Produtos novos entram como rascunho (não aparecem na loja) até você revisar o nome e ativar.</span>
+                  {progress && <span className="block font-medium text-foreground">{progress}</span>}
                 </p>
                 <div className="flex items-center gap-2">
                   <Button variant="ghost" onClick={reset} disabled={step === "saving"}>
@@ -471,6 +702,11 @@ export function InvoiceImportDialog({
                     <span className="min-w-0 flex-1">
                       <span className="font-medium">{r.label}</span>
                       {r.error && <span className="block text-xs text-danger">{r.error}</span>}
+                      {imageNotes[r.index] && (
+                        <span className={cn("block text-xs", imageNotes[r.index].ok ? "text-muted" : "text-warning")}>
+                          {imageNotes[r.index].text}
+                        </span>
+                      )}
                     </span>
                     {r.ok && r.productId && (
                       <Link prefetch={false} href={`/admin/produtos/${r.productId}`} className="shrink-0 text-xs font-semibold text-primary hover:underline">
@@ -481,7 +717,7 @@ export function InvoiceImportDialog({
                 ))}
               </ul>
               <p className="text-xs text-muted">
-                Produtos novos foram criados como <strong>rascunho</strong>: abra cada um para colocar as fotos e ativar na loja.
+                Produtos novos foram criados como <strong>rascunho</strong>: abra cada um para ajustar o nome, conferir as fotos e ativar na loja.
               </p>
               <div className="flex items-center gap-2">
                 <Button onClick={() => onOpenChange(false)}>Concluir</Button>

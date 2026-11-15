@@ -83,7 +83,7 @@ export function nameScore(a: string, b: string): number {
   return common / Math.min(ta.size, tb.size);
 }
 
-export type ExistingProduct = { id: string; name: string; variants: { id: string; label: string; size: string | null; stock: number }[] };
+export type ExistingProduct = { id: string; name: string; variants: { id: string; label: string; size: string | null; stock: number; price: number }[] };
 
 /** Procura o produto já cadastrado mais parecido (só aceita semelhança alta). */
 export function findMatch(item: ScannedItem, products: ExistingProduct[], threshold = 0.75): ProductMatch | null {

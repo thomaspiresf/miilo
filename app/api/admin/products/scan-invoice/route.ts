@@ -62,6 +62,7 @@ export async function POST(request: Request) {
       label: [v.size, v.color].filter(Boolean).join(" · ") || "Único",
       size: v.size,
       stock: v.stock,
+      price: v.price,
     })),
   }));
 
