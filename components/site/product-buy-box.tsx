@@ -6,7 +6,7 @@ import { Bell, Check, ShoppingBag, Store, Zap } from "lucide-react";
 import type { Product, ProductVariant } from "@/lib/types";
 import type { Installment } from "@/lib/mp-installments";
 import { useCart } from "@/lib/cart-store";
-import { imagesForColor } from "@/lib/product-cards";
+import { imagesForColor, visibleColors } from "@/lib/product-cards";
 import { trackAddToCart } from "@/lib/analytics";
 import { discountPercent, formatBRL } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -37,11 +37,15 @@ export function ProductBuyBox({
     () => [...new Set(variants.map((v) => v.size).filter(Boolean))] as string[],
     [variants],
   );
-  const colors = useMemo(() => {
-    const map = new Map<string, string | null>();
-    for (const v of variants) if (v.color && !map.has(v.color)) map.set(v.color, v.color_hex);
-    return [...map.entries()].map(([name, hex]) => ({ name, hex }));
-  }, [variants]);
+  // cor sem nenhuma peça some da lista (ver visibleColors)
+  const colors = useMemo(
+    () =>
+      visibleColors(product).map((name) => ({
+        name,
+        hex: product.variants.find((v) => v.color === name)?.color_hex ?? null,
+      })),
+    [product],
+  );
 
   // Só pré-seleciona tamanho quando há um único. Com vários, o cliente escolhe —
   // assim as cores aparecem todas e só filtram DEPOIS que um tamanho é escolhido.
@@ -49,22 +53,26 @@ export function ProductBuyBox({
   const [added, setAdded] = useState(false);
   const [hint, setHint] = useState(false);
 
+  const needsColor = colors.length > 0 && color == null;
+
   const selected = useMemo(
     () =>
-      variants.find(
-        (v) =>
-          (colors.length === 0 || v.color === color) &&
-          (sizes.length === 0 || v.size === size),
-      ) ?? null,
-    [variants, color, size, colors.length, sizes.length],
+      needsColor
+        ? null
+        : (variants.find(
+            (v) =>
+              (colors.length === 0 || v.color === color) &&
+              (sizes.length === 0 || v.size === size),
+          ) ?? null),
+    [variants, color, size, colors.length, sizes.length, needsColor],
   );
 
   const add = useCart((s) => s.add);
 
-  // estoque de um tamanho dentro da cor selecionada
+  // estoque de um tamanho dentro da cor selecionada (sem cor escolhida, soma todas)
   function sizeStock(s: string) {
     return variants
-      .filter((v) => v.size === s && (colors.length === 0 || v.color === color))
+      .filter((v) => v.size === s && (color == null || v.color === color))
       .reduce((n, v) => n + v.stock, 0);
   }
   // estoque de uma cor — só filtra por tamanho depois que o cliente escolhe um
@@ -75,6 +83,8 @@ export function ProductBuyBox({
   }
 
   const needsSize = sizes.length > 0 && size == null;
+  const needsChoice = needsColor || needsSize;
+  const missing = [needsColor && "a cor", needsSize && "o tamanho"].filter(Boolean).join(" e ");
 
   function addSelected() {
     if (!selected || selected.stock < 1) return false;
@@ -99,14 +109,14 @@ export function ProductBuyBox({
   }
 
   function handleAdd() {
-    if (needsSize) return setHint(true);
+    if (needsChoice) return setHint(true);
     if (!addSelected()) return;
     setAdded(true);
     setTimeout(() => setAdded(false), 1800);
   }
 
   function handleBuyNow() {
-    if (needsSize) return setHint(true);
+    if (needsChoice) return setHint(true);
     if (!addSelected()) return;
     router.push("/checkout");
   }
@@ -118,7 +128,8 @@ export function ProductBuyBox({
       : product.compare_at_from;
   const off = discountPercent(price, compareAt);
   const inst = installments[String(price)];
-  const soldOut = !needsSize && (!selected || selected.stock < 1);
+  const allOut = variants.every((v) => v.stock < 1);
+  const soldOut = allOut || (!needsChoice && (!selected || selected.stock < 1));
 
   return (
     <div className="space-y-5">
@@ -147,8 +158,8 @@ export function ProductBuyBox({
         <div>
           <p className="mb-2 text-sm">
             <span className="font-semibold">Cor:</span>{" "}
-            <span className="text-muted">
-              {color}
+            <span className={cn(color ? "text-muted" : "font-semibold text-primary")}>
+              {color ?? "escolha abaixo"}
               {selected?.sku ? ` | ${selected.sku}` : ""}
             </span>
           </p>
@@ -160,7 +171,11 @@ export function ProductBuyBox({
                 <button
                   key={c.name}
                   type="button"
-                  onClick={() => onColorChange(c.name)}
+                  onClick={() => {
+                    onColorChange(c.name);
+                    setHint(false);
+                    setAdded(false);
+                  }}
                   title={c.name}
                   aria-label={c.name}
                   aria-pressed={active}
@@ -233,7 +248,7 @@ export function ProductBuyBox({
         </div>
       )}
 
-      {!soldOut && !needsSize && (
+      {!soldOut && !needsChoice && (
         <p className="text-xs text-muted">
           {selected && selected.stock <= 5
             ? `Últimas ${selected.stock} unidades`
@@ -243,6 +258,7 @@ export function ProductBuyBox({
 
       {soldOut ? (
         <StockAlertForm
+          key={selected?.id ?? "produto"}
           productId={product.id}
           variantId={selected?.id ?? null}
           variantLabel={
@@ -257,7 +273,7 @@ export function ProductBuyBox({
           <Button
             onClick={handleBuyNow}
             size="lg"
-            className={cn("w-full", needsSize && "opacity-60")}
+            className={cn("w-full", needsChoice && "opacity-60")}
           >
             <Zap className="h-5 w-5" /> Comprar agora
           </Button>
@@ -265,7 +281,7 @@ export function ProductBuyBox({
             onClick={handleAdd}
             size="lg"
             variant="outline"
-            className={cn("w-full", needsSize && "opacity-60")}
+            className={cn("w-full", needsChoice && "opacity-60")}
           >
             {added ? (
               <>
@@ -277,8 +293,10 @@ export function ProductBuyBox({
               </>
             )}
           </Button>
-          {needsSize && (
-            <p className="text-center text-xs text-muted">Selecione o tamanho acima</p>
+          {needsChoice && (
+            <p className={cn("text-center text-xs", hint ? "font-semibold text-primary" : "text-muted")}>
+              Selecione {missing} acima
+            </p>
           )}
         </div>
       )}

@@ -34,6 +34,18 @@ export function productColors(product: Product): string[] {
   return out;
 }
 
+/**
+ * Cores que aparecem na loja: as que ainda têm estoque. Se o produto esgotou por inteiro,
+ * volta todas, pra continuar dando pra pedir o aviso de reposição.
+ */
+export function visibleColors(product: Product): string[] {
+  const colors = productColors(product);
+  const inStock = colors.filter((c) =>
+    product.variants.some((v) => v.color?.toLowerCase() === c.toLowerCase() && v.stock > 0),
+  );
+  return inStock.length ? inStock : colors;
+}
+
 /** Um card da vitrine: um produto, opcionalmente recortado numa cor. */
 export type ProductCardItem = {
   key: string;
@@ -98,6 +110,6 @@ export function explodeByColor(products: Product[]): ProductCardItem[] {
       // um card só (produto sem cor, ou marcado pra "mostrar tudo junto")
       return [cardForColor(p, null, false)];
     }
-    return colors.map((c) => cardForColor(p, c, true));
+    return visibleColors(p).map((c) => cardForColor(p, c, true));
   });
 }
