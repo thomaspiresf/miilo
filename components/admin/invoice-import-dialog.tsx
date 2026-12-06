@@ -14,6 +14,7 @@ import { uploadToStorage } from "@/lib/admin-upload";
 import { computeMargins } from "@/lib/pricing-math";
 import { resizeImageForUpload } from "@/lib/image-resize";
 import { formatBRL, parseMoney } from "@/lib/format";
+import { guessColorHex } from "@/lib/color-names";
 import type { ExistingProduct, ScanItemResult, ScanResponse } from "@/lib/invoice-types";
 import type { CategoryKind, PricingSettings } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -23,7 +24,9 @@ type CategoryOption = { id: string; name: string; kind: CategoryKind };
 const MAX_IMAGE_MB = 10;
 const MAX_IMAGES_PER_ROW = 8;
 
-type RowImage = { id: string; file: File; url: string };
+/** colorKey: de qual variação de cor é a foto (null = vale para o produto todo) */
+type RowImage = { id: string; file: File; url: string; colorKey: string | null };
+type ColorRow = { key: string; color: string; hex: string; quantity: string };
 
 type Row = {
   key: string;
@@ -35,6 +38,8 @@ type Row = {
   price: string;
   size: string;
   color: string;
+  /** variações de cor (vazio = produto sem variação, usa `color` e `quantity`) */
+  colors: ColorRow[];
   categoryId: string;
   productId: string;
   variantId: string;
@@ -63,6 +68,7 @@ function rowFromScan(it: ScanItemResult, categories: CategoryOption[]): Row {
     price: it.suggestedPrice != null ? money(it.suggestedPrice) : "",
     size: it.size ?? "",
     color: it.color ?? "",
+    colors: [],
     categoryId: cat?.id ?? "",
     productId: it.match?.productId ?? "",
     variantId: it.match?.variantId ?? "",
@@ -82,6 +88,7 @@ const blankRow = (): Row => ({
   price: "",
   size: "",
   color: "",
+  colors: [],
   categoryId: "",
   productId: "",
   variantId: "",
@@ -90,12 +97,39 @@ const blankRow = (): Row => ({
   imgBusy: false,
 });
 
+const newColor = (color = "", quantity = "1"): ColorRow => ({ key: newKey(), color, hex: "", quantity });
+
+/** Quantidade total da linha: soma das cores quando há variação. */
+function rowQuantity(r: Row): number {
+  if (r.mode === "new" && r.colors.length > 0) return r.colors.reduce((n, c) => n + Math.round(parseMoney(c.quantity) ?? 0), 0);
+  return Math.round(parseMoney(r.quantity) ?? 0);
+}
+
+/** A nota costuma trazer uma linha por cor: junta as de mesmo nome, tamanho e custo num produto só. */
+function groupColorLines(rows: Row[]): Row[] {
+  const groups = new Map<string, Row[]>();
+  for (const r of rows) {
+    const id = r.mode === "new" && r.color.trim() ? [r.name, r.size, r.cost].join("|").toLowerCase() : r.key;
+    groups.set(id, [...(groups.get(id) ?? []), r]);
+  }
+  return [...groups.values()].map((same) => {
+    if (same.length === 1) return same[0];
+    const colors: ColorRow[] = [];
+    for (const r of same) {
+      const found = colors.find((c) => c.color.toLowerCase() === r.color.trim().toLowerCase());
+      if (found) found.quantity = String(Number(found.quantity) + Number(r.quantity));
+      else colors.push(newColor(r.color.trim(), r.quantity));
+    }
+    return { ...same[0], color: "", colors };
+  });
+}
+
 const fmtPct = (n: number) => `${n.toFixed(1).replace(".", ",")}%`;
 
 /** Custo, preço e quantidade que a linha vai efetivamente usar (null se faltar algo pra calcular margem). */
 function rowEconomics(r: Row, existing: ExistingProduct[]): { cost: number; price: number; qty: number } | null {
   const cost = parseMoney(r.cost);
-  const qty = Math.round(parseMoney(r.quantity) ?? 0);
+  const qty = rowQuantity(r);
   if (cost == null || cost <= 0) return null;
   if (r.mode === "new") {
     const price = parseMoney(r.price);
@@ -146,7 +180,7 @@ export function InvoiceImportDialog({
   const router = useRouter();
   const fileRef = useRef<HTMLInputElement>(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
-  const imgTargetRef = useRef<string>("");
+  const imgTargetRef = useRef<{ row: string; color: string | null }>({ row: "", color: null });
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState<"pick" | "scanning" | "review" | "saving" | "done">("pick");
   const [rows, setRows] = useState<Row[]>([]);
@@ -193,7 +227,7 @@ export function InvoiceImportDialog({
       const json = (await res.json().catch(() => ({}))) as ScanResponse & { error?: string };
       if (!res.ok) throw new Error(json.error || "Falha ao ler a nota");
       setInfo({ supplier: json.supplier, date: json.invoiceDate, message: json.message ?? null });
-      setRows(json.items.length > 0 ? json.items.map((it) => rowFromScan(it, categories)) : [blankRow()]);
+      setRows(json.items.length > 0 ? groupColorLines(json.items.map((it) => rowFromScan(it, categories))) : [blankRow()]);
       setStep("review");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Falha ao ler a nota");
@@ -224,14 +258,43 @@ export function InvoiceImportDialog({
     });
   }
 
-  function pickImages(key: string) {
-    imgTargetRef.current = key;
+  /** Liga as variações: o que já estava em cor/quantidade vira a primeira linha. */
+  function startColors(r: Row) {
+    patch(r.key, { colors: [newColor(r.color, r.quantity), newColor()], color: "" });
+  }
+
+  function patchColor(rowKey: string, colorKey: string, p: Partial<ColorRow>) {
+    setRows((cur) =>
+      cur.map((r) => (r.key === rowKey ? { ...r, colors: r.colors.map((c) => (c.key === colorKey ? { ...c, ...p } : c)) } : r)),
+    );
+  }
+
+  /** Remove uma cor (e as fotos dela). Sem nenhuma, a linha volta a ser um produto simples. */
+  function removeColor(rowKey: string, colorKey: string) {
+    setRows((cur) =>
+      cur.map((r) => {
+        if (r.key !== rowKey) return r;
+        r.images.filter((im) => im.colorKey === colorKey).forEach((im) => URL.revokeObjectURL(im.url));
+        const colors = r.colors.filter((c) => c.key !== colorKey);
+        const last = r.colors.find((c) => c.key === colorKey);
+        return {
+          ...r,
+          colors,
+          images: r.images.filter((im) => im.colorKey !== colorKey),
+          ...(colors.length === 0 && last ? { color: last.color, quantity: last.quantity } : {}),
+        };
+      }),
+    );
+  }
+
+  function pickImages(row: string, color: string | null = null) {
+    imgTargetRef.current = { row, color };
     imgInputRef.current?.click();
   }
 
   /** Redimensiona já na escolha (HEIC do iPhone vira JPEG) — assim a miniatura abre em qualquer navegador. */
   async function addImages(files: FileList | null) {
-    const key = imgTargetRef.current;
+    const { row: key, color: colorKey } = imgTargetRef.current;
     if (imgInputRef.current) imgInputRef.current.value = "";
     if (!files?.length || !key) return;
     setError(null);
@@ -245,7 +308,7 @@ export function InvoiceImportDialog({
       }
       try {
         const prepared = await resizeImageForUpload(file);
-        added.push({ id: newKey(), file: prepared, url: URL.createObjectURL(prepared) });
+        added.push({ id: newKey(), file: prepared, url: URL.createObjectURL(prepared), colorKey });
       } catch {
         problem = `Não consegui abrir "${file.name}".`;
       }
@@ -253,7 +316,7 @@ export function InvoiceImportDialog({
     setRows((cur) =>
       cur.map((r) => {
         if (r.key !== key) return r;
-        const room = Math.max(0, MAX_IMAGES_PER_ROW - r.images.length);
+        const room = Math.max(0, MAX_IMAGES_PER_ROW - r.images.filter((im) => im.colorKey === colorKey).length);
         added.slice(room).forEach((im) => URL.revokeObjectURL(im.url));
         return { ...r, images: [...r.images, ...added.slice(0, room)], imgBusy: false };
       }),
@@ -276,7 +339,7 @@ export function InvoiceImportDialog({
     const items: ImportItem[] = [];
     const sources: Row[] = [];
     for (const r of rows.filter((x) => x.include)) {
-      const qty = Math.round(parseMoney(r.quantity) ?? NaN);
+      const qty = r.mode === "new" && r.colors.length > 0 ? rowQuantity(r) : Math.round(parseMoney(r.quantity) ?? NaN);
       const cost = r.cost.trim() === "" ? 0 : (parseMoney(r.cost) ?? NaN);
       if (!Number.isFinite(qty) || qty < 0) return { items, sources, problem: `Quantidade inválida em “${r.name || "item"}”.` };
       if (!Number.isFinite(cost) || cost < 0) return { items, sources, problem: `Custo inválido em “${r.name || "item"}”.` };
@@ -285,12 +348,22 @@ export function InvoiceImportDialog({
         if (r.name.trim().length < 2) return { items, sources, problem: "Dê um nome a todos os produtos novos." };
         if (!r.categoryId) return { items, sources, problem: `Escolha a categoria de “${r.name}”.` };
         if (price == null || price <= 0) return { items, sources, problem: `Informe o preço de venda de “${r.name}”.` };
+        if (r.colors.some((c) => !c.color.trim())) return { items, sources, problem: `Dê nome a todas as cores de “${r.name}”.` };
+        if (new Set(r.colors.map((c) => c.color.trim().toLowerCase())).size !== r.colors.length)
+          return { items, sources, problem: `Há cores repetidas em “${r.name}”.` };
         items.push({
           mode: "new",
           name: r.name.trim(),
           categoryId: r.categoryId,
           size: r.size.trim() || null,
           color: r.color.trim() || null,
+          colors: r.colors.length
+            ? r.colors.map((c) => ({
+                color: c.color.trim(),
+                colorHex: c.hex || guessColorHex(c.color),
+                quantity: Math.max(0, Math.round(parseMoney(c.quantity) ?? 0)),
+              }))
+            : undefined,
           quantity: qty,
           cost,
           price,
@@ -343,6 +416,8 @@ export function InvoiceImportDialog({
           const fd = new FormData();
           fd.append("productId", r.productId!);
           fd.append("url", path);
+          const color = sources[r.index].colors.find((c) => c.key === im.colorKey)?.color.trim();
+          if (color) fd.append("color", color);
           await addImageUrlAction(fd);
           ok++;
         } catch (err) {
@@ -362,10 +437,44 @@ export function InvoiceImportDialog({
     setStep("done");
   }
 
+  /** Miniaturas + botão de adicionar, do produto todo (colorKey null) ou de uma cor. */
+  const photoStrip = (r: Row, colorKey: string | null) => {
+    const list = r.images.filter((im) => im.colorKey === colorKey);
+    return (
+      <div className="flex flex-wrap gap-2">
+        {list.map((im) => (
+          <div key={im.id} className="relative h-16 w-16 overflow-hidden rounded-lg border border-border bg-black/5">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={im.url} alt="" className="h-full w-full object-cover" />
+            <button
+              type="button"
+              onClick={() => removeImage(r.key, im.id)}
+              aria-label="Remover foto"
+              className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white hover:bg-black/80"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ))}
+        {list.length < MAX_IMAGES_PER_ROW && (
+          <button
+            type="button"
+            onClick={() => pickImages(r.key, colorKey)}
+            disabled={r.imgBusy || step === "saving"}
+            className="flex h-16 w-16 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-border text-[10px] text-muted transition hover:border-foreground/40 hover:text-foreground disabled:opacity-60"
+          >
+            {r.imgBusy ? <Spinner className="h-4 w-4" /> : <ImagePlus className="h-4 w-4" />}
+            {r.imgBusy ? "lendo…" : colorKey ? "Foto" : "Adicionar"}
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const selected = rows.filter((r) => r.include).length;
   const totalCost = rows
     .filter((r) => r.include)
-    .reduce((s, r) => s + (parseMoney(r.cost) ?? 0) * (parseMoney(r.quantity) ?? 0), 0);
+    .reduce((s, r) => s + (parseMoney(r.cost) ?? 0) * rowQuantity(r), 0);
 
   // margem do lote inteiro (só itens com custo, preço e quantidade válidos)
   const batch = (() => {
@@ -517,24 +626,28 @@ export function InvoiceImportDialog({
                               ))}
                             </select>
                           </label>
-                          <label className="text-[11px] font-medium text-muted sm:col-span-2">
+                          <label className={cn("text-[11px] font-medium text-muted", r.colors.length ? "col-span-2 sm:col-span-3" : "sm:col-span-2")}>
                             Tamanho
                             <Input value={r.size} onChange={(e) => patch(r.key, { size: e.target.value })} className="mt-1 h-10" />
                           </label>
-                          <label className="text-[11px] font-medium text-muted">
-                            Cor
-                            <Input value={r.color} onChange={(e) => patch(r.key, { color: e.target.value })} className="mt-1 h-10" />
-                          </label>
-                          <label className="text-[11px] font-medium text-muted sm:col-span-2">
-                            Quantidade
-                            <Input
-                              inputMode="numeric"
-                              value={r.quantity}
-                              onChange={(e) => patch(r.key, { quantity: e.target.value })}
-                              className="mt-1 h-10"
-                            />
-                          </label>
-                          <label className="text-[11px] font-medium text-muted sm:col-span-2">
+                          {r.colors.length === 0 && (
+                            <>
+                              <label className="text-[11px] font-medium text-muted">
+                                Cor
+                                <Input value={r.color} onChange={(e) => patch(r.key, { color: e.target.value })} className="mt-1 h-10" />
+                              </label>
+                              <label className="text-[11px] font-medium text-muted sm:col-span-2">
+                                Quantidade
+                                <Input
+                                  inputMode="numeric"
+                                  value={r.quantity}
+                                  onChange={(e) => patch(r.key, { quantity: e.target.value })}
+                                  className="mt-1 h-10"
+                                />
+                              </label>
+                            </>
+                          )}
+                          <label className={cn("text-[11px] font-medium text-muted", r.colors.length ? "sm:col-span-3" : "sm:col-span-2")}>
                             Custo unit. (R$)
                             <Input
                               inputMode="decimal"
@@ -543,7 +656,7 @@ export function InvoiceImportDialog({
                               className="mt-1 h-10"
                             />
                           </label>
-                          <label className="col-span-2 text-[11px] font-medium text-muted sm:col-span-2">
+                          <label className={cn("text-[11px] font-medium text-muted", r.colors.length ? "sm:col-span-3" : "col-span-2 sm:col-span-2")}>
                             Preço de venda (R$)
                             <Input
                               inputMode="decimal"
@@ -568,37 +681,70 @@ export function InvoiceImportDialog({
                           )}
                           {eco && <MarginInfo cost={eco.cost} price={eco.price} pricing={pricing} />}
 
-                          <div className="col-span-full">
-                            <p className="mb-1.5 text-[11px] font-medium text-muted">
-                              Fotos <span className="font-normal">(opcional — dá pra adicionar depois no produto)</span>
-                            </p>
-                            <div className="flex flex-wrap gap-2">
-                              {r.images.map((im) => (
-                                <div key={im.id} className="relative h-16 w-16 overflow-hidden rounded-lg border border-border bg-black/5">
-                                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                                  <img src={im.url} alt="" className="h-full w-full object-cover" />
-                                  <button
-                                    type="button"
-                                    onClick={() => removeImage(r.key, im.id)}
-                                    aria-label="Remover foto"
-                                    className="absolute right-0.5 top-0.5 rounded-full bg-black/60 p-0.5 text-white hover:bg-black/80"
-                                  >
-                                    <X className="h-3 w-3" />
-                                  </button>
+                          {r.colors.length === 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => startColors(r)}
+                              className="col-span-full justify-self-start text-xs font-semibold text-primary hover:underline"
+                            >
+                              + Este produto tem variações de cor
+                            </button>
+                          ) : (
+                            <div className="col-span-full space-y-2.5">
+                              <p className="text-[11px] font-medium text-muted">
+                                Cores <span className="font-normal">— um produto só, com {rowQuantity(r)} peça{rowQuantity(r) === 1 ? "" : "s"} no total</span>
+                              </p>
+                              {r.colors.map((c) => (
+                                <div key={c.key} className="space-y-2 rounded-xl border border-border p-2.5">
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      type="color"
+                                      value={c.hex || guessColorHex(c.color) || "#cccccc"}
+                                      onChange={(e) => patchColor(r.key, c.key, { hex: e.target.value })}
+                                      aria-label="Tom da bolinha"
+                                      className="h-9 w-9 shrink-0 cursor-pointer rounded border-0 bg-transparent p-0"
+                                    />
+                                    <Input
+                                      value={c.color}
+                                      onChange={(e) => patchColor(r.key, c.key, { color: e.target.value })}
+                                      placeholder="Cor (ex.: Verde)"
+                                      className="h-10 min-w-0 flex-1"
+                                    />
+                                    <Input
+                                      inputMode="numeric"
+                                      value={c.quantity}
+                                      onChange={(e) => patchColor(r.key, c.key, { quantity: e.target.value })}
+                                      aria-label="Quantidade desta cor"
+                                      className="h-10 w-20 shrink-0"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => removeColor(r.key, c.key)}
+                                      aria-label="Remover cor"
+                                      className="shrink-0 rounded-lg p-1.5 text-muted hover:bg-danger/10 hover:text-danger"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </button>
+                                  </div>
+                                  {photoStrip(r, c.key)}
                                 </div>
                               ))}
-                              {r.images.length < MAX_IMAGES_PER_ROW && (
-                                <button
-                                  type="button"
-                                  onClick={() => pickImages(r.key)}
-                                  disabled={r.imgBusy || step === "saving"}
-                                  className="flex h-16 w-16 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-border text-[10px] text-muted transition hover:border-foreground/40 hover:text-foreground disabled:opacity-60"
-                                >
-                                  {r.imgBusy ? <Spinner className="h-4 w-4" /> : <ImagePlus className="h-4 w-4" />}
-                                  {r.imgBusy ? "lendo…" : "Adicionar"}
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                onClick={() => patch(r.key, { colors: [...r.colors, newColor()] })}
+                                className="text-xs font-semibold text-primary hover:underline"
+                              >
+                                + Adicionar cor
+                              </button>
                             </div>
+                          )}
+
+                          <div className="col-span-full">
+                            <p className="mb-1.5 text-[11px] font-medium text-muted">
+                              {r.colors.length ? "Fotos gerais" : "Fotos"}{" "}
+                              <span className="font-normal">(opcional — dá pra adicionar depois no produto)</span>
+                            </p>
+                            {photoStrip(r, null)}
                           </div>
                         </div>
                       ) : (

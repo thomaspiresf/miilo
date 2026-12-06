@@ -3,31 +3,12 @@
 import { useActionState, useMemo, useState } from "react";
 import { saveProductAction } from "@/app/admin/actions";
 import { isSimpleKind, type Category, type Product } from "@/lib/types";
-import { parseMoney } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Field, Input, Label } from "@/components/ui/input";
+import { Field, Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/misc";
 import { VariantEditor } from "@/components/admin/variant-editor";
-
-type VariantRow = {
-  id?: string;
-  size: string;
-  color: string;
-  colorHex: string;
-  price: string;
-  stock: string;
-  weightGrams: string;
-};
-
-const emptyRow: VariantRow = {
-  size: "",
-  color: "",
-  colorHex: "",
-  price: "",
-  stock: "0",
-  weightGrams: "300",
-};
+import { GoodsVariantEditor } from "@/components/admin/goods-variant-editor";
 
 type AgeUnit = "meses" | "anos";
 
@@ -50,10 +31,10 @@ export function ProductForm({
     () => categories.find((c) => c.id === categoryId)?.kind ?? null,
     [categories, categoryId],
   );
-  // brinquedo/livro: campos Material+Medidas, sem tamanho/cor, idade em anos.
+  // brinquedo/livro: campos Material+Medidas, sem tamanho, idade em anos.
   const isGoods = isSimpleKind(kind);
-  // se o produto já tiver 2+ variações (raro), mantém a grade pra não perder dados.
-  const goodsSimple = isGoods && (product?.variants.length ?? 0) <= 1;
+  // se já tiver várias variações COM tamanho (raro), mantém a grade pra não perder dados.
+  const goodsSimple = isGoods && ((product?.variants.length ?? 0) <= 1 || !product?.variants.some((v) => v.size));
 
   // faixa etária — guardada em meses no banco, editável em meses ou anos.
   // só mostra em "anos" quando os valores são múltiplos exatos de 12 (sem perder precisão).
@@ -90,37 +71,6 @@ export function ProductForm({
     v.trim() === "" || !Number.isFinite(Number(v))
       ? ""
       : String(Math.round(Number(v) * factor));
-
-  const [rows, setRows] = useState<VariantRow[]>(
-    product && product.variants.length
-      ? product.variants.map((v) => ({
-          id: v.id,
-          size: v.size ?? "",
-          color: v.color ?? "",
-          colorHex: v.color_hex ?? "",
-          price: String(v.price),
-          stock: String(v.stock),
-          weightGrams: String(v.weight_grams),
-        }))
-      : [{ ...emptyRow }],
-  );
-
-  function updateRow(i: number, patch: Partial<VariantRow>) {
-    setRows((r) => r.map((row, idx) => (idx === i ? { ...row, ...patch } : row)));
-  }
-
-  // brinquedo/livro sem variação: 1 "variação" só, sem tamanho/cor.
-  const simpleVariantsJson = JSON.stringify(
-    rows.slice(0, 1).map((r) => ({
-      id: r.id,
-      size: null,
-      color: null,
-      colorHex: null,
-      price: parseMoney(r.price) ?? 0,
-      stock: parseInt(r.stock || "0", 10),
-      weightGrams: parseInt(r.weightGrams || "300", 10),
-    })),
-  );
 
   return (
     <form action={action} className="space-y-6">
@@ -318,9 +268,7 @@ export function ProductForm({
           Produto ativo (visível na loja)
         </label>
 
-        {isGoods ? (
-          <input type="hidden" name="splitByColor" value="on" />
-        ) : (
+        {goodsSimple ? null : (
           <label className="flex items-start gap-2 text-sm">
             <input
               type="checkbox"
@@ -341,38 +289,7 @@ export function ProductForm({
       </div>
 
       {goodsSimple ? (
-        <div className="rounded-2xl border border-border bg-surface p-5">
-          <input type="hidden" name="variants" value={simpleVariantsJson} />
-          <Label>Preço e estoque</Label>
-          <p className="mb-3 mt-1 text-xs text-muted">
-            {kind === "livros" ? "Livro" : "Brinquedo"} não tem tamanho nem cor —
-            é só o preço, o estoque e o peso.
-          </p>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <Field label="Preço R$">
-              <Input
-                inputMode="decimal"
-                value={rows[0].price}
-                onChange={(e) => updateRow(0, { price: e.target.value })}
-                placeholder="59.90"
-              />
-            </Field>
-            <Field label="Estoque">
-              <Input
-                inputMode="numeric"
-                value={rows[0].stock}
-                onChange={(e) => updateRow(0, { stock: e.target.value })}
-              />
-            </Field>
-            <Field label="Peso com caixa (g)" hint="para o frete">
-              <Input
-                inputMode="numeric"
-                value={rows[0].weightGrams}
-                onChange={(e) => updateRow(0, { weightGrams: e.target.value })}
-              />
-            </Field>
-          </div>
-        </div>
+        <GoodsVariantEditor product={product} noun={kind === "livros" ? "livro" : "brinquedo"} />
       ) : (
         <VariantEditor product={product} />
       )}

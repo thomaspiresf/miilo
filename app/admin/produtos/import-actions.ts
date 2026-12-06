@@ -5,6 +5,7 @@ import { z } from "zod";
 import { requireAdmin } from "@/lib/auth";
 import { adminCreateProduct, adminListProducts, adminSetProductCost, adminSetVariantStock } from "@/lib/data/admin";
 import { logAction } from "@/lib/data/audit";
+import { guessColorHex } from "@/lib/color-names";
 
 const optStr = (max: number) =>
   z.preprocess((v) => (typeof v === "string" && v.trim() ? v.trim() : null), z.string().max(max).nullable());
@@ -16,6 +17,18 @@ const itemSchema = z.discriminatedUnion("mode", [
     categoryId: z.string().min(1, "Escolha a categoria"),
     size: optStr(30),
     color: optStr(40),
+    /** variações de cor: quando vem, substitui `color`/`quantity` (um produto, várias cores) */
+    colors: z
+      .array(
+        z.object({
+          color: z.string().trim().min(1, "Dê nome a todas as cores").max(40),
+          colorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable(),
+          quantity: z.number().int().min(0).max(9999),
+        }),
+      )
+      .max(30)
+      .refine((list) => new Set(list.map((c) => c.color.toLowerCase())).size === list.length, "Há cores repetidas")
+      .optional(),
     quantity: z.number().int().min(0).max(9999),
     cost: z.number().min(0).max(100000),
     price: z.number().positive("Informe o preço de venda").max(100000),
@@ -59,6 +72,9 @@ export async function importInvoiceItemsAction(
     const it = parsed.data;
     try {
       if (it.mode === "new") {
+        const colors = it.colors?.length
+          ? it.colors
+          : [{ color: it.color, colorHex: guessColorHex(it.color), quantity: it.quantity }];
         const id = await adminCreateProduct(
           {
             name: it.name,
@@ -77,7 +93,14 @@ export async function importInvoiceItemsAction(
             active: false, // rascunho: só vai pra loja depois da foto e da sua revisão
             splitByColor: false,
           },
-          [{ size: it.size, color: it.color, colorHex: null, price: it.price, stock: it.quantity, weightGrams: 300 }],
+          colors.map((c) => ({
+            size: it.size,
+            color: c.color,
+            colorHex: c.colorHex,
+            price: it.price,
+            stock: c.quantity,
+            weightGrams: 300,
+          })),
           it.cost > 0 ? it.cost : null,
         );
         created++;

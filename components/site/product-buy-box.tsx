@@ -6,6 +6,7 @@ import { Bell, Check, ShoppingBag, Store, Zap } from "lucide-react";
 import type { Product, ProductVariant } from "@/lib/types";
 import type { Installment } from "@/lib/mp-installments";
 import { useCart } from "@/lib/cart-store";
+import { imagesForColor } from "@/lib/product-cards";
 import { trackAddToCart } from "@/lib/analytics";
 import { discountPercent, formatBRL } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -84,7 +85,7 @@ export function ProductBuyBox({
       name: product.name,
       variantLabel: variantLabel(selected),
       unitPrice: selected.price,
-      imageUrl: product.images[0]?.url ?? null,
+      imageUrl: imagesForColor(product.images, selected.color)[0]?.url ?? null,
       maxStock: selected.stock,
       weightGrams: selected.weight_grams,
     });
