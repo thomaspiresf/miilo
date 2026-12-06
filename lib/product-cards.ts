@@ -12,6 +12,15 @@ export function imagesForColor(images: ProductImage[], color: string | null) {
   return untagged.length ? untagged : images;
 }
 
+/**
+ * Fotos da galeria na página do produto: as da cor escolhida vêm primeiro (viram a foto principal),
+ * seguidas das gerais (sem cor). Fotos de outras cores ficam de fora.
+ */
+export function galleryForColor(images: ProductImage[], color: string | null) {
+  const tagged = color ? images.filter((im) => im.color?.toLowerCase() === color.toLowerCase()) : [];
+  return tagged.length ? [...tagged, ...images.filter((im) => !im.color)] : imagesForColor(images, color);
+}
+
 /** Cores distintas de um produto, na ordem em que aparecem nas variações. */
 export function productColors(product: Product): string[] {
   const seen = new Set<string>();

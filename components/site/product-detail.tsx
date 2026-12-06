@@ -4,7 +4,7 @@ import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
 import type { Product } from "@/lib/types";
 import type { Installment } from "@/lib/mp-installments";
-import { imagesForColor } from "@/lib/product-cards";
+import { galleryForColor } from "@/lib/product-cards";
 import { ProductGallery } from "@/components/site/product-gallery";
 import { ProductBuyBox } from "@/components/site/product-buy-box";
 import { trackViewItem } from "@/lib/analytics";
@@ -53,7 +53,7 @@ function ProductDetailInner({
   const first = product.variants.find((v) => v.stock > 0) ?? product.variants[0];
   const [color, setColor] = useState<string | null>(initialColor ?? first?.color ?? null);
 
-  const gallery = imagesForColor(product.images, color);
+  const gallery = galleryForColor(product.images, color);
   // remonta a galeria só quando o conjunto de fotos realmente muda
   const galleryKey = gallery.map((im) => im.id).join(",");
 
